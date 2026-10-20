@@ -16,6 +16,7 @@ const swaggerJsdoc = require('swagger-jsdoc');
 
 const config = require('./config');
 const logger = require('./utils/logger');
+const { sanitizeForLog } = require('./utils/sapErrorSanitizer');
 const db = require('./database/connection');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
 const requestLoggers = require('./middleware/requestLogger');
@@ -302,7 +303,7 @@ const startServer = async () => {
       try {
         await syncPreciosEmpaque(null, {
           json: (data) => logger.info(`Cron sync empaque: ${data.message}`),
-        }, (err) => { if (err) logger.error('Cron sync empaque error:', err); });
+        }, (err) => { if (err) logger.error('Cron sync empaque error:', sanitizeForLog(err)); });
       } catch (err) {
         logger.error('Cron sync empaque excepción:', err.message);
       }
@@ -380,11 +381,11 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
  * MANEJO DE ERRORES NO CAPTURADOS
  */
 process.on('unhandledRejection', (reason, promise) => {
-  logger.error('Unhandled Rejection at:', promise, 'reason:', reason);
+  logger.error('Unhandled Rejection at:', promise, 'reason:', sanitizeForLog(reason));
 });
 
 process.on('uncaughtException', (error) => {
-  logger.error('Uncaught Exception:', error);
+  logger.error('Uncaught Exception:', sanitizeForLog(error));
   gracefulShutdown('UNCAUGHT_EXCEPTION');
 });
 

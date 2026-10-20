@@ -7,6 +7,7 @@ const axios = require('axios');
 const https = require('https');
 const logger = require('../utils/logger').child({ service: 'SAP' });
 const config = require('../config');
+const { sanitizeForLog, toSafeSapError } = require('../utils/sapErrorSanitizer');
 
 // Fallback: infiere tamaño/forma desde el nombre del producto cuando el UDF viene null en SAP.
 // Mismo patrón que el fallback de unidades_por_paquete (regex sobre el nombre).
@@ -146,13 +147,10 @@ class SAPService {
         }
         // Para otros errores, loguear el detalle que SAP retorna
         if (error.response) {
-          logger.warn('SAP HTTP Error:', {
-            status: error.response.status,
-            url: error.config?.url,
-            message: error.response.data?.error?.message?.value || error.response.statusText,
-          });
+          logger.warn('SAP HTTP Error:', sanitizeForLog(error));
         }
-        return Promise.reject(error);
+        // Único punto de salida de errores axios: se propaga un error sin config/request/cookies.
+        return Promise.reject(toSafeSapError(error));
       }
     );
   }
@@ -177,20 +175,23 @@ class SAPService {
         clearTimeout(this.sessionTimeout);
       }
       this.sessionTimeout = setTimeout(() => {
-        this.login();
+        this.login().catch((e) => logger.error('Renovación de sesión SAP fallida:', sanitizeForLog(e)));
       }, 25 * 60 * 1000);
 
       logger.info('Sesión SAP iniciada correctamente');
       return this.sessionId;
     } catch (error) {
-      logger.error('Error al iniciar sesión en SAP:', error.message);
+      logger.error('Error al iniciar sesión en SAP:', sanitizeForLog(error));
       const loginError = new Error(`Error de autenticación SAP: ${error.message}`);
       // Preservar response/code del error original de axios: quienes llaman
       // ensureSession() necesitan distinguir un rechazo de negocio de SAP
       // (credenciales inválidas, con response) de una falla de transporte
       // (SAP inalcanzable, sin response) para decidir si reintentar.
-      loginError.response = error.response;
+      // Solo status/statusText/data: la respuesta cruda de axios trae config.data (con la clave).
+      const seguro = toSafeSapError(error);
+      loginError.response = seguro.response;
       loginError.code = error.code;
+      loginError.sap = seguro.sap;
       throw loginError;
     }
   }

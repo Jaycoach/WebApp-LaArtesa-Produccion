@@ -6,6 +6,7 @@
 const db = require('../database/connection');
 const sapService = require('../services/sap.service');
 const logger = require('../utils/logger');
+const { sanitizeForLog } = require('../utils/sapErrorSanitizer');
 const { simularAjusteDivisorPorGrupo, recalcularTotalesMasa } = require('./fases.controller');
 
 /**
@@ -281,7 +282,7 @@ const sincronizarSAP = async (req, res, next) => {
     });
   } catch (error) {
     await client.query('ROLLBACK');
-    logger.error('Error en sincronización SAP:', error);
+    logger.error('Error en sincronización SAP:', sanitizeForLog(error));
 
     // Registrar error en log
     await db.query(
@@ -317,7 +318,7 @@ const getOrdenes = async (req, res, next) => {
       count: ordenes.length
     });
   } catch (error) {
-    logger.error('Error al obtener órdenes de SAP:', error);
+    logger.error('Error al obtener órdenes de SAP:', sanitizeForLog(error));
     res.status(500).json({
       success: false,
       message: 'Error al consultar SAP',
@@ -384,7 +385,7 @@ const verificarStock = async (req, res, next) => {
       }
     });
   } catch (error) {
-    logger.error('Error al verificar stock:', error);
+    logger.error('Error al verificar stock:', sanitizeForLog(error));
     res.status(500).json({
       success: false,
       message: 'Error al verificar disponibilidad de stock',
@@ -1541,7 +1542,7 @@ const sincronizarDesdeOV = async (req, res, next) => {
     });
   } catch (error) {
     await client.query('ROLLBACK');
-    logger.error('Error en sincronización OV:', error);
+    logger.error('Error en sincronización OV:', sanitizeForLog(error));
 
     await db.query(
       `INSERT INTO sap_sync_log (tipo_operacion, estado, error_message)
@@ -1573,7 +1574,7 @@ const testConexionSAP = async (req, res, next) => {
       message: 'Conexión con SAP Service Layer exitosa',
     });
   } catch (error) {
-    logger.error('Error de conexión SAP:', error);
+    logger.error('Error de conexión SAP:', sanitizeForLog(error));
     return res.status(500).json({
       success: false,
       message: 'No se pudo conectar con SAP Service Layer',
@@ -1613,7 +1614,7 @@ const getOrdenesVenta = async (req, res, next) => {
       },
     });
   } catch (error) {
-    logger.error('Error obteniendo OV de SAP:', error);
+    logger.error('Error obteniendo OV de SAP:', sanitizeForLog(error));
     return res.status(500).json({
       success: false,
       message: 'Error consultando SAP',
@@ -1693,7 +1694,7 @@ const sincronizarTiposMasa = async (req, res, next) => {
       data: { total_sap: totalSap, insertados, ya_existian: yaExistian },
     });
   } catch (error) {
-    logger.error('Error sincronizando tipos de masa:', error);
+    logger.error('Error sincronizando tipos de masa:', sanitizeForLog(error));
 
     await db.query(
       `INSERT INTO sap_sync_log (tipo_operacion, estado, error_message)
@@ -1948,7 +1949,7 @@ const sincronizarBOM = async (req, res, next) => {
     });
 
   } catch (error) {
-    logger.error('Error en sincronización BOM:', error);
+    logger.error('Error en sincronización BOM:', sanitizeForLog(error));
 
     await db.query(
       `INSERT INTO sap_sync_log (tipo_operacion, estado, error_message)
@@ -2213,7 +2214,7 @@ const sincronizarInventarioMP = async (req, res, next) => {
     });
   } catch (error) {
     try { await client.query('ROLLBACK'); } catch (_) { /* ya cerrada */ }
-    logger.error('Error sincronizando inventario MP:', error);
+    logger.error('Error sincronizando inventario MP:', sanitizeForLog(error));
     return next(error);
   } finally {
     client.release();
@@ -2381,7 +2382,7 @@ const sincronizarLotesItem = async (req, res, next) => {
     });
   } catch (error) {
     try { await client.query('ROLLBACK'); } catch (_) { /* ya cerrada */ }
-    logger.error('Error en sincronizarLotesItem:', error);
+    logger.error('Error en sincronizarLotesItem:', sanitizeForLog(error));
     return next(error);
   } finally {
     client.release();

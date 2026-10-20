@@ -13,6 +13,7 @@ const fasesModel = require('../models/fases.model');
 const db        = require('../database/connection');
 const logger     = require('../utils/logger');
 const sapService    = require('../services/sap.service');
+const { sanitizeForLog } = require('../utils/sapErrorSanitizer');
 // Fix B: la subdivisión (y su lógica de ajuste de grupo "Fase 4") se movió a
 // completarFase('planificacion') en fases.controller.js — este archivo ya no
 // necesita importar nada de subdivisión/plan de lotes.
@@ -572,7 +573,7 @@ const enviarInventoryGenExits = async (masaId, usuarioId, fechaLocal) => {
       || err?.response?.data?.error?.message
       || err?.response?.data?.message
       || err.message;
-    logger.error(`SAP error detalle masa ${masaId}:`, JSON.stringify(err?.response?.data || {}));
+    logger.error(`SAP error detalle masa ${masaId}:`, sanitizeForLog(err));
     logger.error(`Error enviando InventoryGenExits para masa ${masaId}: ${sapMsg}`);
     try {
       await db.query(
