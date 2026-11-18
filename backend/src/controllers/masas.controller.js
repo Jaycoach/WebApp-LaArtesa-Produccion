@@ -13,18 +13,8 @@ const {
   simularPlanLotes, guardarPlanLotes,
 } = require('./fases.controller');
 
-// Etiquetas para el mensaje de bloqueo de aprobación — deben coincidir con
-// CAMPOS_MAESTRO_LABELS en frontend/src/pages/Planificacion/ListaMasas.tsx
-// (mismo criterio, dos capas distintas: backend arma el mensaje de error,
-// frontend arma el badge del listado).
-const CAMPOS_MAESTRO_LABELS = {
-  tamanio: 'tamaño',
-  forma: 'forma',
-  peso_masa_dividida: 'peso de masa dividida',
-  multiplo_divisor: 'múltiplo divisor',
-  sales_qty_per_pack: 'unidades por paquete',
-  dias_vencimiento: 'días de vencimiento',
-};
+// Reglas de aptitud (R1-R4) y etiquetas de dato maestro: viven en un solo lugar.
+const { exigirAptitudMasa, validarAptitudMasa, validarAptitudMasas } = require('../services/aptitud.service');
 
 /**
  * @desc    Obtener masas por fecha
@@ -51,8 +41,12 @@ const getMasasByFecha = async (req, res, next) => {
     }
 
     const masas = await fasesModel.getMasasByFecha(fecha, fase || null);
+    // Aptitud (R1-R4) solo de las masas aún sin aprobar: una consulta para todas.
+    const idsSinAprobar = masas.filter(m => ['PLANIFICACION', 'PENDIENTE'].includes(m.estado)).map(m => m.id);
+    const aptitudPorMasa = idsSinAprobar.length > 0 ? await validarAptitudMasas(idsSinAprobar, db) : new Map();
     const masasParseadas = masas.map(m => ({
       ...m,
+      aptitud: aptitudPorMasa.get(Number(m.id)) || null,
       total_kilos_base:           parseFloat(m.total_kilos_base)           || 0,
       total_kilos_con_merma:      parseFloat(m.total_kilos_con_merma)      || 0,
       total_kilos_pesado_real:    parseFloat(m.total_kilos_pesado_real)    || 0,
@@ -94,9 +88,11 @@ const getMasaById = async (req, res, next) => {
       });
     }
 
+    const aptitud = await validarAptitudMasa(id, db);
+
     res.json({
       success: true,
-      data: masa,
+      data: { ...masa, aptitud },
     });
   } catch (error) {
     logger.error('Error al obtener masa:', error);
@@ -435,69 +431,40 @@ const aprobarMasaCore = async (id, userId, opts = {}) => {
     throw err;
   }
 
-  // Bloqueo por producto — dato maestro incompleto (sesión 2026-08-21, migración
-  // 061). NO bloquea la masa completa: los productos con sap_articulos.campos_incompletos
-  // no vacío (o sin fila en sap_articulos, nunca sincronizado) quedan marcados
-  // apto_produccion=false y no participan de recalcularTotalesMasa/consolidación
-  // de ingredientes/notificación de empaque — el resto de la masa avanza igual.
-  // requiere_formado (migración 060) queda fuera a propósito de este chequeo, ver
-  // migración 061.
-  // Reevalúa en las DOS direcciones (no solo a false) — necesario para que un
-  // reintento de aprobación, después de corregir el dato en SAP y resincronizar
-  // Inventario, refleje el estado real: si no fuera bidireccional, un producto
-  // ya corregido seguiría bloqueado por el intento anterior fallido.
-  await db.query(
-    `UPDATE productos_por_masa pm
-     SET apto_produccion = NOT (
-       NOT EXISTS (SELECT 1 FROM sap_articulos sa WHERE sa.item_code = pm.sap_item_code)
-       OR EXISTS (
-         SELECT 1 FROM sap_articulos sa
-         WHERE sa.item_code = pm.sap_item_code
-           AND array_length(sa.campos_incompletos, 1) > 0
-       )
-     ),
-     updated_at = NOW()
-     WHERE pm.masa_id = $1`,
-    [id]
-  );
+  // Bloqueo de la MASA COMPLETA (integridad SAP → Orbit): un solo producto no
+  // producible (inexistente/inactivo, dato maestro incompleto, sin BOM o BOM sin
+  // peso — reglas R1-R4 en services/aptitud.service.js) impide aprobar. Va ANTES
+  // de cualquier escritura: un 400 no deja rastro en la BD.
+  await exigirAptitudMasa(id, db);
 
-  // Si NINGÚN producto quedó apto, no se puede aprobar la masa — bloquear por
-  // completo en vez de dejarla avanzar a APROBADA sin nada que producir. Bug
-  // real encontrado en sesión de validación (2026-08-21, masa 2025/BAGUETTE):
-  // sin este guard, la masa quedaba APROBADA con total_kilos_base=0 y
-  // "Iniciar Pesaje" fallaba después con un mensaje engañoso ("sin ItemCode
-  // SAP") que no reflejaba la causa real (dato maestro incompleto).
-  const aptosResult = await db.query(
-    `SELECT
-       COUNT(*) FILTER (WHERE pm.apto_produccion = true) AS aptos,
-       json_agg(
-         json_build_object(
-           'producto_nombre', pm.producto_nombre,
-           'sap_item_code', pm.sap_item_code,
-           'campos_incompletos', sa.campos_incompletos
-         )
-       ) FILTER (WHERE pm.apto_produccion = false) AS incompletos
-     FROM productos_por_masa pm
-     LEFT JOIN sap_articulos sa ON sa.item_code = pm.sap_item_code
-     WHERE pm.masa_id = $1`,
+  // Con la masa apta, el peso SIEMPRE sale de la BOM vigente (SUM grupo_sap 181 por
+  // paquete); sap_articulos.gramaje (SWeight1) no interviene. Se recalcula antes del
+  // delta y de recalcularTotalesMasa, que dependen de gramaje_unitario.
+  const recalculoPeso = await db.query(
+    `UPDATE productos_por_masa pm
+     SET gramaje_unitario  = ROUND(b.kg * 1000, 2),
+         kilos_pedidos     = b.kg * pm.unidades_pedidas,
+         kilos_programados = b.kg * pm.unidades_programadas,
+         updated_at        = NOW()
+     FROM (
+       SELECT item_code_padre, SUM(cantidad) AS kg
+       FROM sap_bom_componentes WHERE grupo_sap = 181 GROUP BY item_code_padre
+     ) b
+     WHERE pm.masa_id = $1 AND b.item_code_padre = pm.sap_item_code
+     RETURNING pm.sap_item_code, pm.gramaje_unitario, pm.kilos_programados`,
     [id]
   );
-  const { aptos, incompletos } = aptosResult.rows[0];
-  if (parseInt(aptos, 10) === 0) {
-    const detalle = (incompletos || [])
-      .map(p => {
-        const campos = (p.campos_incompletos || [])
-          .map(c => CAMPOS_MAESTRO_LABELS[c] || c)
-          .join(', ');
-        return `${p.producto_nombre} (${campos || 'sin sincronizar en SAP'})`;
-      })
-      .join('; ');
-    const err = new Error(
-      `No se puede aprobar: ningún producto de la masa tiene dato maestro completo en SAP. Corregir en SAP y resincronizar: ${detalle}`
-    );
-    err.statusCode = 400;
-    throw err;
+  for (const r of recalculoPeso.rows) {
+    logger.info(`Masa ${id}: peso desde BOM — ${r.sap_item_code}: ${r.gramaje_unitario} g/paquete, ${r.kilos_programados} kg programados`);
   }
+
+  // apto_produccion se conserva (otros filtros del backend lo leen): tras el gate
+  // todos los productos de la masa son aptos; se reescribe en true para limpiar
+  // marcas de intentos anteriores.
+  await db.query(
+    `UPDATE productos_por_masa SET apto_produccion = true, updated_at = NOW() WHERE masa_id = $1`,
+    [id]
+  );
 
   // Marcar masa como APROBADA
   await db.query(
@@ -730,7 +697,7 @@ const aprobarMasa = async (req, res, next) => {
     return res.json(result);
   } catch (error) {
     if (error.statusCode) {
-      return res.status(error.statusCode).json({ success: false, message: error.message });
+      return res.status(error.statusCode).json({ success: false, message: error.message, bloqueantes: error.bloqueantes });
     }
     logger.error('Error al aprobar masa:', error);
     next(error);
@@ -764,7 +731,7 @@ const aprobarMasaBulk = async (req, res, next) => {
         });
         exitosas.push({ id, masaInfo: result.masaInfo, totalPaquetes: result.totalPaquetes });
       } catch (error) {
-        fallidas.push({ id, error: error.message || 'Error desconocido' });
+        fallidas.push({ id, error: error.message || 'Error desconocido', bloqueantes: error.bloqueantes });
       }
     }
 

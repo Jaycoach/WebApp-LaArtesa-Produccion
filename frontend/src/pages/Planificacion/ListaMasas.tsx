@@ -14,16 +14,7 @@ import { MasaProduccionResumen, displayLote } from '../../types/api';
 import { ModalCancelarMasa } from '@/components/common/ModalCancelarMasa';
 import { MasasFiltroDropdown, masaCumpleFiltro } from '@/components/common/MasasFiltroDropdown';
 
-// Etiquetas para mostrarle a Lisette qué campo falta en SAP — deben coincidir
-// con los nombres que devuelve detectarCamposIncompletos (sap.service.js).
-const CAMPOS_MAESTRO_LABELS: Record<string, string> = {
-  tamanio: 'tamaño',
-  forma: 'forma',
-  peso_masa_dividida: 'peso de masa dividida',
-  multiplo_divisor: 'múltiplo divisor',
-  sales_qty_per_pack: 'unidades por paquete',
-  dias_vencimiento: 'días de vencimiento',
-};
+import { CAMPOS_MAESTRO_LABELS, BloqueoMasaBanner, MotivoBadges } from '@/components/masas/BloqueoMasa';
 
 /**
  * Página: Lista de masas de producción del día
@@ -473,9 +464,9 @@ export const ListaMasas: React.FC = () => {
                         {(masa.estado === 'PLANIFICACION' || masa.estado === 'PENDIENTE') && (
                           <button
                             onClick={(e) => handleAprobar(e, masa.id)}
-                            disabled={aprobarMutation.isPending}
-                            className="px-2 py-1 bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded disabled:opacity-50"
-                            title="Aprobar"
+                            disabled={aprobarMutation.isPending || (!!masa.aptitud && !masa.aptitud.apta)}
+                            className="px-2 py-1 bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded disabled:opacity-50 disabled:cursor-not-allowed"
+                            title={masa.aptitud && !masa.aptitud.apta ? 'No se puede aprobar: hay productos con datos pendientes en SAP' : 'Aprobar'}
                           >
                             ✓
                           </button>
@@ -510,6 +501,7 @@ export const ListaMasas: React.FC = () => {
 
                   {expandida && (
                     <div className="px-4 md:px-6 pb-3 bg-gray-50/60">
+                      <BloqueoMasaBanner masaId={masa.id} aptitud={masa.aptitud} puedeSincronizar={esSupervisor} />
                       <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-gray-500 pt-2 pb-2 md:hidden">
                         <span>{kgMostrado} kg</span>
                         <span>{masa.total_ordenes} OV</span>
@@ -554,7 +546,11 @@ export const ListaMasas: React.FC = () => {
                                   antes de intentar aprobar. campos_incompletos viaja en vivo
                                   desde sap_articulos (fases.model.js) — no depende de que se
                                   haya aprobado nada. */}
-                              {p.campos_incompletos && p.campos_incompletos.length > 0 && (
+                              {(() => {
+                                const bl = masa.aptitud?.bloqueantes.find((b) => b.sap_item_code === p.sap_item_code);
+                                return bl ? <p className="mt-0.5"><MotivoBadges bloqueante={bl} /></p> : null;
+                              })()}
+                              {!masa.aptitud?.bloqueantes.some((b) => b.sap_item_code === p.sap_item_code) && p.campos_incompletos && p.campos_incompletos.length > 0 && (
                                 <p className="text-[11px] text-amber-700 mt-0.5">
                                   ⚠ Dato incompleto en SAP ({p.campos_incompletos.map(c => CAMPOS_MAESTRO_LABELS[c] || c).join(', ')})
                                   {' — no se produce hasta corregirlo en SAP.'}

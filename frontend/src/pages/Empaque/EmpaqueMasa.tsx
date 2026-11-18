@@ -251,6 +251,76 @@ const Etiqueta: React.FC<{ data: any; onClose: () => void }> = ({ data, onClose 
 };
 
 // ── Modal observación de faltantes ──────────────────────────────────────────
+// Control de cantidades: Horneado cuenta PANES, Empaque cuenta PAQUETES (× panes por paquete).
+// Si lo empacado supera lo horneado, se exige el nombre de quien confirma antes de enviar a SAP.
+interface FilaExcesoCantidad {
+  producto_nombre: string;
+  sap_item_code: string;
+  horneadas_panes: number;
+  empacadas_paquetes: number;
+  unidades_por_paquete: number;
+  empacadas_panes: number;
+  comparacion?: string;
+}
+const ModalConfirmarCantidades: React.FC<{
+  filas: FilaExcesoCantidad[];
+  onConfirmar: (nombre: string) => void;
+  onCancelar: () => void;
+}> = ({ filas, onConfirmar, onCancelar }) => {
+  const [nombre, setNombre] = useState('');
+  const valido = nombre.trim().length >= 3;
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+      <div className="bg-white rounded-lg shadow-xl p-6 w-full max-w-lg">
+        <h3 className="font-bold text-lg mb-2 text-red-700">Unidades empacadas superan lo horneado</h3>
+        <p className="text-sm text-gray-600 mb-3">
+          Revise las cantidades: Horneado registra panes y Empaque registra paquetes. Si son correctas, confirme con el nombre de quien autoriza el envío a SAP.
+        </p>
+        <div className="bg-red-50 border border-red-200 rounded p-3 mb-4 space-y-2">
+          {filas.map((f, i) => (
+            <div key={i} className="text-sm">
+              <div className="font-semibold text-gray-800">
+                {f.producto_nombre} <span className="text-xs text-gray-500">[{f.sap_item_code}]</span>
+                {f.comparacion === 'TOTAL_MASA' && <span className="text-xs text-gray-500"> (comparado contra el total de la masa)</span>}
+              </div>
+              <div className="flex justify-between text-gray-700">
+                <span>Horneado: <b>{Number(f.horneadas_panes).toLocaleString('es-CO')}</b> panes</span>
+                <span>
+                  Empacado: <b className="text-red-600">{Number(f.empacadas_paquetes).toLocaleString('es-CO')}</b> paq
+                  {f.unidades_por_paquete > 1 && <> × {f.unidades_por_paquete} = <b className="text-red-600">{Number(f.empacadas_panes).toLocaleString('es-CO')}</b> panes</>}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+        <label className="block text-sm font-semibold text-gray-700 mb-1">
+          Nombre de quien confirma <span className="text-red-500">*</span>
+        </label>
+        <input
+          type="text"
+          value={nombre}
+          onChange={e => setNombre(e.target.value)}
+          maxLength={80}
+          placeholder="Nombre y apellido"
+          className="w-full border border-gray-300 rounded px-3 py-2 text-sm focus:ring-2 focus:ring-red-400"
+        />
+        <div className="flex gap-2 mt-4">
+          <button
+            onClick={() => { if (valido) onConfirmar(nombre.trim()); }}
+            disabled={!valido}
+            className="flex-1 bg-red-600 text-white py-2 rounded hover:bg-red-700 disabled:opacity-40 font-medium"
+          >
+            Confirmar y enviar a SAP
+          </button>
+          <button onClick={onCancelar} className="px-4 py-2 border border-gray-300 rounded hover:bg-gray-50">
+            Cancelar
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const ModalFaltantes: React.FC<{
   faltantes: { nombre: string; ov: string; faltante: number }[];
   onConfirmar: (obs: string) => void;
@@ -685,6 +755,7 @@ const PanelEmpaqueMasa: React.FC<{
   const [msg, setMsg] = useState<{ tipo: 'ok' | 'err'; texto: string } | null>(null);
   const [modalMO, setModalMO] = useState(false);
   const [modalFaltantes, setModalFaltantes] = useState<{ faltantes: any[] } | null>(null);
+  const [modalCantidades, setModalCantidades] = useState<{ filas: FilaExcesoCantidad[]; obs?: string } | null>(null);
   const [modalResumen, setModalResumen] = useState<{ docEntrada?: string | null; docSalida?: string | null } | null>(null);
   const [etiquetaData, setEtiquetaData] = useState<any>(null);
   const [guardadoIds, setGuardadoIds] = useState<Set<number>>(new Set());
@@ -751,7 +822,7 @@ const PanelEmpaqueMasa: React.FC<{
     finally { setSavingId(null); }
   };
 
-  const handleCompletar = async (obsOverride?: string) => {
+  const handleCompletar = async (obsOverride?: string, nombreConfirma?: string) => {
     // Guardia UX: bloquear si no se guardó explícitamente el detalle de
     // ningún producto (bug real: la usuaria completaba la fase con valores
     // tecleados pero nunca guardados vía PATCH /detalle/:productoId). El
@@ -790,7 +861,11 @@ const PanelEmpaqueMasa: React.FC<{
       const fecha_local = `${ahora.getFullYear()}-${String(ahora.getMonth()+1).padStart(2,'0')}-${String(ahora.getDate()).padStart(2,'0')}`;
       const resultado = await api(`/empaque/${masa.id}/completar`, {
         method: 'POST',
-        body: JSON.stringify({ observaciones: obsOverride || null, fecha_local }),
+        body: JSON.stringify({
+          observaciones: obsOverride || null,
+          fecha_local,
+          ...(nombreConfirma ? { confirmacion_cantidades: { nombre_confirma: nombreConfirma } } : {}),
+        }),
       });
       qc.invalidateQueries({ queryKey: ['empaque-pendientes'] });
       refetchMasaActual();
@@ -805,6 +880,10 @@ const PanelEmpaqueMasa: React.FC<{
         });
       }
     } catch (e: any) {
+      if (e?.status === 409 && e?.data?.codigo === 'CANTIDADES_EXCEDEN_HORNEADO') {
+        setModalCantidades({ filas: e.data.data || [], obs: obsOverride });
+        return;
+      }
       const itemSinStock = e?.data?.item_sin_stock;
       if (itemSinStock) {
         mostrar('err',
@@ -1344,6 +1423,13 @@ const PanelEmpaqueMasa: React.FC<{
           tiposMO={tiposMO}
           onClose={() => setModalMO(false)}
           onSave={() => {}}
+        />
+      )}
+      {modalCantidades && (
+        <ModalConfirmarCantidades
+          filas={modalCantidades.filas}
+          onConfirmar={(nombre) => { const obs = modalCantidades.obs; setModalCantidades(null); handleCompletar(obs, nombre); }}
+          onCancelar={() => setModalCantidades(null)}
         />
       )}
       {modalFaltantes && (
@@ -1933,10 +2019,11 @@ export const EmpaqueMasa: React.FC = () => {
     finally { setSavingEmpaque(null); }
   };
 
+  const [cantidadesOV, setCantidadesOV] = useState<{ masaId: number; filas: FilaExcesoCantidad[] } | null>(null);
   const completarMut = useMutation({
-    mutationFn: (masaId: number) => api(`/empaque/${masaId}/completar`, {
+    mutationFn: ({ masaId, nombre }: { masaId: number; nombre?: string }) => api(`/empaque/${masaId}/completar`, {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify(nombre ? { confirmacion_cantidades: { nombre_confirma: nombre } } : {}),
     }),
     onSuccess: (data) => {
       qc.invalidateQueries({ queryKey: ['empaque-ov', docNumBuscar] });
@@ -1948,7 +2035,11 @@ export const EmpaqueMasa: React.FC = () => {
       const costoTxt = c ? `Costo total: $${COP(c.total)} | $/ud: $${COP(c.unitario)}` : '';
       mostrarMsg('ok', ['Completado', costoTxt, docsTxt && `SAP: ${docsTxt}`].filter(Boolean).join(' — '));
     },
-    onError: (e: any) => {
+    onError: (e: any, variables: { masaId: number; nombre?: string }) => {
+      if (e?.status === 409 && e?.data?.codigo === 'CANTIDADES_EXCEDEN_HORNEADO') {
+        setCantidadesOV({ masaId: variables.masaId, filas: e.data.data || [] });
+        return;
+      }
       // 409 = entrada ya enviada a SAP — bloquear sin mensaje de error genérico
       if (e?.status === 409 && e?.data?.already_sent) {
         mostrarMsg('err', `⚠ Entrada de mercancía ya registrada en SAP (DocNum ${e.data.sap_doc_num_entrada}). No se puede enviar de nuevo.`);
@@ -1986,6 +2077,13 @@ export const EmpaqueMasa: React.FC = () => {
     <div className="p-4 max-w-5xl mx-auto">
       <BarraNavegacionFases />
       <h1 className="text-2xl font-bold mb-5 text-gray-800">Empaque</h1>
+      {cantidadesOV && (
+        <ModalConfirmarCantidades
+          filas={cantidadesOV.filas}
+          onConfirmar={(nombre) => { const m = cantidadesOV.masaId; setCantidadesOV(null); completarMut.mutate({ masaId: m, nombre }); }}
+          onCancelar={() => setCantidadesOV(null)}
+        />
+      )}
 
       <div className="flex gap-1 mb-5 border-b border-gray-200">
         <button
@@ -2199,7 +2297,7 @@ export const EmpaqueMasa: React.FC = () => {
                                 );
                                 return;
                               }
-                              completarMut.mutate(sm.id);
+                              completarMut.mutate({ masaId: sm.id });
                             }}
                             disabled={completarMut.isPending || !!sm.sap_doc_entry_entrada}
                             className="text-xs px-3 py-1 bg-green-600 text-white rounded hover:bg-green-700 disabled:opacity-50"

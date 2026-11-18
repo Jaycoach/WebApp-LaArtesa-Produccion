@@ -11,6 +11,7 @@
 
 const fasesModel = require('../models/fases.model');
 const db        = require('../database/connection');
+const { bloquearSiNoApta } = require('../services/aptitud.service');
 const logger     = require('../utils/logger');
 const sapService    = require('../services/sap.service');
 const { sanitizeForLog } = require('../utils/sapErrorSanitizer');
@@ -751,6 +752,11 @@ const confirmarPesaje = async (req, res, next) => {
         },
       });
     }
+
+    // Bloqueo de la MASA COMPLETA antes de transmitir el pesaje: si un producto perdió BOM/peso
+    // o dato maestro desde la aprobación (sync de BOM de las 6:00/21:00), no se confirma ni se
+    // sube nada a SAP. Después de confirmar, la corrección es manual (no automática).
+    if (await bloquearSiNoApta(masaId, res, db)) return;
 
     // Auto-completar ingredientes de decoración: nadie los pesa a mano, pero sí se
     // descuentan del inventario asignando lote FEFO (mismo criterio que el resto del sistema).

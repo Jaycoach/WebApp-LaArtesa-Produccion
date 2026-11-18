@@ -8,6 +8,11 @@
  */
 const db = require('../database/connection');
 const logger = require('../utils/logger');
+const { validarAptitudMasa } = require('../services/aptitud.service');
+
+const MSG_SIN_PESO_COSTO = 'Producto(s) sin peso/costo válido: requiere corrección de datos por el administrador del sistema antes de enviar a SAP';
+const MSG_SIN_BOM_VALIDA = 'Producto(s) sin lista de materiales válida en SAP: la lista debe crearse en SAP y sincronizarse; luego el administrador del sistema corrige los datos antes de enviar a SAP';
+const LIMITE_COMMENTS_SAP = 254; // OIGN.Comments (nvarchar 254)
 
 // ── helper: obtener config ───────────────────────────────────────────────────
 const getCfg = async (clave) => {
@@ -501,7 +506,7 @@ exports.completarEmpaque = async (req, res) => {
   const client = await db.getClient();
   try {
     const { masaId } = req.params;
-    const { observaciones, fecha_local } = req.body;
+    const { observaciones, fecha_local, confirmacion_cantidades } = req.body;
 
     await client.query('BEGIN');
 
@@ -535,8 +540,9 @@ exports.completarEmpaque = async (req, res) => {
 
     // 1. Productos y unidades empacadas
     const prodsR = await client.query(
-      `SELECT ppm.id, ppm.sap_item_code, ppm.gramaje_unitario,
+      `SELECT ppm.id, ppm.sap_item_code, ppm.producto_nombre, ppm.gramaje_unitario,
               COALESCE(ppm.unidades_pan_por_paquete, 1) AS unidades_pan_por_paquete,
+              COALESCE(ppm.unidades_por_paquete, 1) AS unidades_por_paquete,
               COALESCE(ed.unidades_empacadas, 0) AS uds_empacadas,
               ppm.kilos_programados, ppm.costo_mp_total_prod
        FROM productos_por_masa ppm
@@ -585,6 +591,100 @@ exports.completarEmpaque = async (req, res) => {
       return res.status(422).json({
         success: false,
         message: 'No se puede completar el empaque: no hay unidades empacadas guardadas para ningún producto. Guarda el detalle de unidades empacadas antes de completar la fase.',
+      });
+    }
+
+    // ── DEFENSA FINAL antes de construir cualquier documento SAP ─────────────────
+    // Cualquiera de estas guardas aborta TODO el envío (ni entrada ni salida). Empaque
+    // corre sobre masas ya pesadas: no corrige nada automáticamente, solo impide enviar
+    // basura a SAP; la corrección la hace el administrador del sistema.
+    const prodsEmpacados = prodsR.rows.filter(p => parseInt(p.uds_empacadas) > 0);
+    const etiquetaProd = (p) => `${p.producto_nombre || 'sin nombre'} [${p.sap_item_code || 'sin código'}]`;
+
+    // (a) BOM válida — MISMO helper de aptitud, solo reglas de BOM (R3 y R4). "Ninguna
+    //     línea" no basta: una BOM con solo empaque tampoco pasa. Aplica aun si la entrada
+    //     ya existe, porque la salida de materiales de empaque se arma desde la BOM.
+    const aptBOM = await validarAptitudMasa(masaId, client, {
+      soloBOM: true, productoIds: prodsEmpacados.map(p => p.id),
+    });
+    if (!aptBOM.apta) {
+      await client.query('ROLLBACK');
+      logger.warn(`Empaque masa ${masaId}: envío a SAP abortado — BOM inválida: ${aptBOM.bloqueantes.map(b => `${b.sap_item_code}(${b.motivos.join('+')})`).join(', ')}`);
+      return res.status(400).json({
+        success: false,
+        codigo: 'EMPAQUE_SIN_BOM_VALIDA',
+        message: `${MSG_SIN_BOM_VALIDA}: ${aptBOM.bloqueantes.map(b => `${b.producto_nombre} [${b.sap_item_code}]`).join('; ')}`,
+        bloqueantes: aptBOM.bloqueantes,
+      });
+    }
+
+    // (b) Peso: un producto empacado con gramaje_unitario <= 0 produce UnitPrice 0 en SAP.
+    if (!yaEntrada) {
+      const sinPeso = prodsEmpacados.filter(p => !(parseFloat(p.gramaje_unitario) > 0));
+      if (sinPeso.length > 0) {
+        await client.query('ROLLBACK');
+        logger.warn(`Empaque masa ${masaId}: envío a SAP abortado — gramaje_unitario <= 0: ${sinPeso.map(p => p.sap_item_code).join(', ')}`);
+        return res.status(400).json({
+          success: false,
+          codigo: 'EMPAQUE_SIN_PESO_O_COSTO',
+          message: `${MSG_SIN_PESO_COSTO}: ${sinPeso.map(etiquetaProd).join('; ')}`,
+          productos: sinPeso.map(p => ({ producto_masa_id: p.id, sap_item_code: p.sap_item_code, producto_nombre: p.producto_nombre })),
+        });
+      }
+    }
+
+    // (c) Control de cantidades: Horneado cuenta PANES, Empaque cuenta PAQUETES →
+    //     empacadas_panes = paquetes × unidades_por_paquete (valor SAP). Si superan lo
+    //     horneado exige confirmar con el nombre de quien confirma.
+    let excesoCantidades = [];
+    if (!yaEntrada) {
+      const hornR = await client.query(
+        `SELECT unidades_terminadas, unidades_terminadas_por_producto
+         FROM registros_horneado WHERE masa_id = $1 ORDER BY fecha_registro DESC LIMIT 1`,
+        [masaId]
+      );
+      const horneado = hornR.rows[0] || null;
+      const porProd = (horneado && horneado.unidades_terminadas_por_producto && typeof horneado.unidades_terminadas_por_producto === 'object')
+        ? horneado.unidades_terminadas_por_producto : {};
+      const hayDesglose = prodsEmpacados.some(p => Number.isFinite(parseFloat(porProd[String(p.id)])));
+      const armar = (p, horneadasPanes) => {
+        const paq = parseInt(p.uds_empacadas);
+        const upp = parseFloat(p.unidades_por_paquete) > 0 ? parseFloat(p.unidades_por_paquete) : 1;
+        return {
+          producto_masa_id: p.id, sap_item_code: p.sap_item_code, producto_nombre: p.producto_nombre,
+          horneadas_panes: horneadasPanes, empacadas_paquetes: paq, unidades_por_paquete: upp,
+          empacadas_panes: Math.round(paq * upp),
+        };
+      };
+      if (hayDesglose) {
+        for (const p of prodsEmpacados) {
+          const h = parseFloat(porProd[String(p.id)]);
+          if (!Number.isFinite(h)) continue; // Horneado no registró este producto: no hay contra qué comparar
+          const fila = armar(p, h);
+          if (fila.empacadas_panes > h) excesoCantidades.push(fila);
+        }
+      } else {
+        // Sin desglose por producto: se compara contra el total (clave total_sin_desglose o columna).
+        const totalH = parseFloat(porProd.total_sin_desglose ?? horneado?.unidades_terminadas);
+        if (Number.isFinite(totalH)) {
+          const filas = prodsEmpacados.map(p => armar(p, null));
+          const totalPanes = filas.reduce((s, f) => s + f.empacadas_panes, 0);
+          if (totalPanes > totalH) {
+            excesoCantidades = filas.map(f => ({ ...f, horneadas_panes: totalH, comparacion: 'TOTAL_MASA' }));
+          }
+        } else {
+          logger.warn(`Empaque masa ${masaId}: Horneado no registró cantidades — control de cantidades omitido.`);
+        }
+      }
+    }
+    const nombreConfirma = String(confirmacion_cantidades?.nombre_confirma ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 80);
+    if (excesoCantidades.length > 0 && nombreConfirma.length < 3) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        success: false,
+        codigo: 'CANTIDADES_EXCEDEN_HORNEADO',
+        message: 'Las unidades empacadas superan las unidades terminadas en Horneado. Verifique y, si son correctas, confirme con el nombre de quien autoriza.',
+        data: excesoCantidades,
       });
     }
 
@@ -686,6 +786,54 @@ exports.completarEmpaque = async (req, res) => {
       );
     }
 
+    // (d) Defensa final de precio: ninguna línea de InventoryGenEntries puede salir con
+    //     UnitPrice <= 0 (tras el redondeo a 2 decimales que se envía a SAP). Si alguna
+    //     lo hace, se aborta TODO (el ROLLBACK revierte también los costos del paso 8).
+    if (!yaEntrada) {
+      const sinPrecio = prodsEmpacados.filter(p => {
+        const c = costosPorProducto.get(p.id);
+        return !(c && parseFloat(c.unitarioProd.toFixed(2)) > 0);
+      });
+      if (sinPrecio.length > 0) {
+        await client.query('ROLLBACK');
+        logger.warn(`Empaque masa ${masaId}: envío a SAP abortado — UnitPrice <= 0: ${sinPrecio.map(p => p.sap_item_code).join(', ')}`);
+        return res.status(400).json({
+          success: false,
+          codigo: 'EMPAQUE_SIN_PESO_O_COSTO',
+          message: `${MSG_SIN_PESO_COSTO}: ${sinPrecio.map(etiquetaProd).join('; ')}`,
+          productos: sinPrecio.map(p => ({ producto_masa_id: p.id, sap_item_code: p.sap_item_code, producto_nombre: p.producto_nombre })),
+        });
+      }
+    }
+
+    // Confirmación de cantidades: se persiste antes de enviar a SAP (progreso_fases.datos_fase
+    // de EMPAQUE, jsonb existente) y su nota viaja en el Comments del documento.
+    let notaConfirmacion = '';
+    if (excesoCantidades.length > 0) {
+      const tsBogota = new Date().toLocaleString('sv-SE', { timeZone: 'America/Bogota' });
+      const confirmacion = {
+        confirmacion_cantidades: {
+          usuario_id: req.user?.id ?? null,
+          nombre_confirma: nombreConfirma,
+          timestamp_bogota: tsBogota,
+          zona_horaria: 'America/Bogota',
+          productos: excesoCantidades.map(e => ({
+            producto_masa_id: e.producto_masa_id, sap_item_code: e.sap_item_code,
+            horneadas_panes: e.horneadas_panes, empacadas_paquetes: e.empacadas_paquetes,
+            unidades_por_paquete: e.unidades_por_paquete, empacadas_panes: e.empacadas_panes,
+          })),
+        },
+      };
+      await client.query(
+        `UPDATE progreso_fases
+         SET datos_fase = COALESCE(datos_fase, '{}'::jsonb) || $2::jsonb
+         WHERE masa_id = $1 AND fase = 'EMPAQUE'`,
+        [masaId, JSON.stringify(confirmacion)]
+      );
+      notaConfirmacion = ` | Cant. confirmada por ${nombreConfirma} (${tsBogota})`;
+      logger.info(`Empaque masa ${masaId}: cantidades sobre lo horneado confirmadas por "${nombreConfirma}" (usuario ${req.user?.id}): ${excesoCantidades.map(e => `${e.sap_item_code} ${e.empacadas_panes}>${e.horneadas_panes}`).join(', ')}`);
+    }
+
     // 9. Marcar empaque y fase completados — SE EJECUTA DESPUÉS de SAP (ver paso 9b más abajo)
     // No se marca COMPLETADA aquí para evitar estado inconsistente si SAP falla
 
@@ -735,7 +883,7 @@ exports.completarEmpaque = async (req, res) => {
         if (entradaLines.length) {
           const sapRespEntrada = await sapServiceEntrada.client.post('/InventoryGenEntries', {
             DocDate:       fecha_local || new Date().toISOString().split('T')[0],
-            Comments:      `Producción terminada masa ${masaId} - Lote ${loteProduccion}`,
+            Comments:      `Producción terminada masa ${masaId} - Lote ${loteProduccion}${notaConfirmacion}`.slice(0, LIMITE_COMMENTS_SAP),
             U_JZ_NumMasa:  String(masaId),
             DocumentLines: entradaLines,
           });

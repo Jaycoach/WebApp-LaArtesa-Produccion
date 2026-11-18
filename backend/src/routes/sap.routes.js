@@ -108,6 +108,7 @@ router.post('/sincronizar-bom', checkRole(['admin', 'supervisor']), (req, res, n
  */
 router.post('/sincronizar-inventario-mp', checkRole(['admin', 'supervisor']), sapController.sincronizarInventarioMP);
 router.post('/sincronizar-lotes-item', checkRole(['admin', 'supervisor']), sapController.sincronizarLotesItem);
+router.post('/resincronizar-masa/:masaId', checkRole(['admin', 'supervisor']), sapController.resincronizarMasa);
 
 /**
  * @route   GET /api/sap/inventario-mp

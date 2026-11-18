@@ -7,6 +7,7 @@ const db = require('../database/connection');
 const sapService = require('../services/sap.service');
 const logger = require('../utils/logger');
 const { sanitizeForLog } = require('../utils/sapErrorSanitizer');
+const { validarAptitudMasa } = require('../services/aptitud.service');
 const { simularAjusteDivisorPorGrupo, recalcularTotalesMasa } = require('./fases.controller');
 
 /**
@@ -878,22 +879,13 @@ const sincronizarDesdeOV = async (req, res, next) => {
           [itemCode]
         );
         const kgBOM = parseFloat(bomResult.rows[0].kg_por_unidad || 0);
-        if (kgBOM > 0) {
-          kiloPorItemCode[itemCode] = kgBOM;
-        } else {
-          const artResult = await client.query(
-            `SELECT gramaje, sales_qty_per_pack FROM sap_articulos WHERE item_code = $1`,
-            [itemCode]
-          );
-          const gramaje = parseFloat(artResult.rows[0]?.gramaje || 0);
-          const qtyPerPack = parseFloat(artResult.rows[0]?.sales_qty_per_pack || 1);
-          if (gramaje > 0) {
-            kiloPorItemCode[itemCode] = (gramaje * qtyPerPack) / 1000;
-            logger.warn(`BOM vacío para ${itemCode} — usando fallback gramaje: ${gramaje}g × ${qtyPerPack} = ${kiloPorItemCode[itemCode].toFixed(4)} kg/paquete`);
-          } else {
-            kiloPorItemCode[itemCode] = 0;
-            logger.warn(`BOM vacío y gramaje=0 para ${itemCode}. Kilos quedarán en 0. Sincroniza BOM.`);
-          }
+        // El peso SOLO sale de la BOM sincronizada (nunca de sap_articulos.gramaje /
+        // SWeight1, ni de estimaciones). Sin BOM los kilos quedan en 0: la OV se importa
+        // y se ve en Orbit, pero la masa no se puede aprobar hasta que exista la BOM
+        // (services/aptitud.service.js).
+        kiloPorItemCode[itemCode] = kgBOM > 0 ? kgBOM : 0;
+        if (!(kgBOM > 0)) {
+          logger.warn(`sincronizarDesdeOV: ${itemCode} sin BOM con peso (grupo 181) — kilos en 0; la masa quedará bloqueada al aprobar hasta crear/sincronizar la BOM en SAP.`);
         }
       }
 
@@ -1711,242 +1703,354 @@ const sincronizarTiposMasa = async (req, res, next) => {
 };
 
 /**
+ * Núcleo de la sincronización de BOM — reutilizado por el endpoint/cron
+ * (sincronizarBOM) y por la resincronización puntual desde una masa bloqueada
+ * (resincronizarMasa). Lanza ante cualquier error de SAP/consulta: nunca borra
+ * nada en ese caso. Devuelve el resumen que el endpoint responde y registra.
+ *
+ * Regla de negocio: sap_bom_componentes es ESPEJO de SAP.
+ *   - Artículo que SAP devolvió SIN líneas de BOM → se borra su BOM en Orbit.
+ *   - Sync completo: padres que ya no vienen en el universo de SAP → se borran.
+ *   - Sync puntual: solo se tocan los ítems del filtro.
+ *   - Componente repetido en SAP → Orbit SUMA las cantidades (es el mismo insumo).
+ */
+// Freno de seguridad del sync COMPLETO: si el espejo fuera a borrar la BOM de más de este
+// número de padres (fuera del universo de SAP), no borra ninguno y lo reporta.
+const MAX_PADRES_HUERFANOS_POR_SYNC = 25;
+
+const sincronizarBOMCore = async (itemCodesFiltro) => {
+  const esSyncPuntual = !!(itemCodesFiltro && itemCodesFiltro.length > 0);
+
+  logger.info(
+    esSyncPuntual
+      ? `Iniciando sincronización puntual de BOM para: ${itemCodesFiltro.join(', ')}`
+      : 'Iniciando sincronización de BOM desde SAP...'
+  );
+
+  // 0. Sincronizar tipos de masa primero (peso_maximo_division) — no crítico,
+  //    si falla no debe tumbar el resto de la sincronización de BOM.
+  //    Se omite en sync puntual: no aplica a un ítem específico.
+  if (!esSyncPuntual) {
+    try {
+      const tiposMasaResult = await syncTiposMasaCore();
+      logger.info(`Tipos de masa (dentro de BOM sync): ${tiposMasaResult.insertados} nuevos, ${tiposMasaResult.yaExistian} actualizados/ya existían`);
+    } catch (tiposMasaErr) {
+      logger.warn(`Sincronización de tipos de masa falló dentro de BOM sync (no crítico): ${tiposMasaErr.message}`);
+    }
+  }
+
+  // 1. Traer artículos con tipo de masa desde SAP (todos, o solo el filtro puntual).
+  //    Si esta llamada falla, lanza: NO se borra nada (un error de SAP no es "sin BOM").
+  const usarHana = process.env.SAP_READ_MODE === 'hana';
+  let articulos = usarHana
+    ? await sapService.getArticulosConTipoMasaConBOMHANA(itemCodesFiltro)
+    : await sapService.getArticulosConTipoMasa();
+
+  if (!usarHana && esSyncPuntual) {
+    // Service Layer no soporta filtro nativo aquí: se filtra en memoria tras traer todo.
+    articulos = articulos.filter(a => itemCodesFiltro.includes(String(a.itemCode).toUpperCase()));
+  }
+
+  const itemCodesNoEncontrados = esSyncPuntual
+    ? itemCodesFiltro.filter(c => !articulos.some(a => String(a.itemCode).toUpperCase() === c))
+    : [];
+
+  let bomEliminadas = 0;
+  const eliminarBOMDePadre = async (padre, motivo) => {
+    const del = await db.query(`DELETE FROM sap_bom_componentes WHERE item_code_padre = $1`, [padre]);
+    if (del.rowCount > 0) {
+      bomEliminadas++;
+      logger.info(`BOM sync: BOM de ${padre} eliminada de Orbit (${del.rowCount} componentes) — ${motivo}`);
+    }
+  };
+
+  if (articulos.length === 0) {
+    // Sync puntual con SAP respondiendo bien: el ítem no está activo/con tipo de masa en SAP.
+    // Su BOM en Orbit ya no es espejo de nada → se elimina. En sync completo con universo
+    // vacío NO se borra nada (una respuesta vacía no se interpreta como "SAP no tiene BOM").
+    if (esSyncPuntual) {
+      for (const c of itemCodesNoEncontrados) await eliminarBOMDePadre(c, 'ítem sin tipo de masa / inactivo en SAP');
+    }
+    return {
+      vacio: true,
+      message: esSyncPuntual
+        ? 'Ninguno de los códigos indicados tiene tipo de masa configurado en SAP'
+        : 'SAP no retornó artículos con tipo de masa configurado',
+      data: {
+        articulos_procesados: 0, bom_sincronizados: 0, sin_bom: 0,
+        bom_eliminadas: bomEliminadas, componentes_consolidados: 0,
+        item_codes_no_encontrados: itemCodesNoEncontrados,
+      },
+    };
+  }
+
+  let articulosUpserted = 0;
+  let bomSincronizados  = 0;
+  let sinBOM            = 0;
+  let componentesConsolidados = 0;
+  const errores         = [];
+
+  for (const articulo of articulos) {
+    try {
+      // Dato maestro del artículo YA NO se escribe aquí — sincronizarBOM solo escribe
+      // listas de materiales (sap_bom_componentes). El único dueño de sap_articulos es
+      // sincronizarInventarioMP (sesión 2026-08-20, sección 3.8).
+      articulosUpserted++;
+
+      // 2. Obtener BOM del artículo — ya viene incluido si usamos HANA.
+      //    En Service Layer getBOM devuelve null SOLO para -2028 (sin BOM); cualquier
+      //    otro error lanza y cae al catch de abajo (no se borra nada).
+      const bomLines = usarHana
+        ? (articulo.bom || []).map(c => ({
+            ItemCode: c.itemCode, ItemName: c.itemName, Quantity: c.quantity,
+            Warehouse: c.warehouse, IssueMethod: c.issueMethod, VisualOrder: c.visualOrder,
+          }))
+        : await sapService.getBOM(articulo.itemCode);
+
+      if (!bomLines || bomLines.length === 0) {
+        sinBOM++;
+        // SAP respondió OK y el artículo no tiene lista de materiales → espejo: se borra.
+        await eliminarBOMDePadre(articulo.itemCode, 'SAP no tiene lista de materiales para el artículo');
+        continue;
+      }
+
+      // 3. Obtener UoM e ItemsGroupCode de todos los componentes — ya viene incluido si usamos HANA
+      const uomMap = usarHana
+        ? Object.fromEntries((articulo.bom || []).map(c => [
+            c.itemCode, { uom: c.uom, grupoSap: c.grupoSap, esDecoracion: c.esDecoracion },
+          ]))
+        : await sapService.getItemsUoM(bomLines.map(l => l.ItemCode));
+
+      // 3a. Consolidar componentes repetidos: el mismo insumo en varias líneas de la BOM
+      //     se SUMA (visual_order = el menor; warehouse e issue_method de la primera línea).
+      //     Sin esto, el UNIQUE (padre, componente) + ON CONFLICT dejaba solo la última línea.
+      const porComponente = new Map();
+      for (const line of bomLines) {
+        const cant = Number(line.Quantity) || 0;
+        const orden = line.VisualOrder || 0;
+        const previo = porComponente.get(line.ItemCode);
+        if (!previo) {
+          porComponente.set(line.ItemCode, { line: { ...line, Quantity: cant, VisualOrder: orden }, cantidades: [cant] });
+        } else {
+          previo.line.Quantity += cant;
+          previo.line.VisualOrder = Math.min(previo.line.VisualOrder, orden);
+          previo.cantidades.push(cant);
+        }
+      }
+      for (const [comp, v] of porComponente) {
+        v.line.Quantity = Math.round(v.line.Quantity * 1e6) / 1e6;
+        if (v.cantidades.length > 1) {
+          componentesConsolidados++;
+          logger.info(`BOM sync: componente repetido consolidado — padre=${articulo.itemCode} componente=${comp} líneas=${v.cantidades.length} cantidades=[${v.cantidades.join(', ')}] suma=${v.line.Quantity}`);
+        }
+      }
+      const lineasConsolidadas = [...porComponente.values()].map(v => v.line);
+      const itemCodeComp = lineasConsolidadas.map(l => l.ItemCode);
+
+      // 3b. Eliminar componentes que ya no existen en el BOM de SAP
+      //     Esto garantiza que la DB quede idéntica a lo que dice SAP.
+      const deleted = await db.query(
+        `DELETE FROM sap_bom_componentes
+         WHERE item_code_padre = $1
+           AND item_code_comp != ALL($2::varchar[])`,
+        [articulo.itemCode, itemCodeComp]
+      );
+      if (deleted.rowCount > 0) {
+        logger.info(`BOM sync: eliminados ${deleted.rowCount} componentes obsoletos de ${articulo.itemCode}`);
+      }
+
+      // 4. Upsert de cada componente (ya consolidado) con uom y grupo_sap
+      for (const line of lineasConsolidadas) {
+        const uomInfo  = uomMap[line.ItemCode] || { uom: null, grupoSap: null, esDecoracion: false };
+        const esEmpaque = uomInfo.grupoSap === 182;
+
+        await db.query(
+          `INSERT INTO sap_bom_componentes
+             (item_code_padre, item_code_comp, item_name_comp,
+              cantidad, warehouse, issue_method, visual_order,
+              uom, grupo_sap, es_empaque, es_decoracion,
+              synced_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,CURRENT_TIMESTAMP)
+           ON CONFLICT (item_code_padre, item_code_comp) DO UPDATE SET
+             item_name_comp = EXCLUDED.item_name_comp,
+             cantidad       = EXCLUDED.cantidad,
+             warehouse      = EXCLUDED.warehouse,
+             issue_method   = EXCLUDED.issue_method,
+             visual_order   = EXCLUDED.visual_order,
+             uom            = EXCLUDED.uom,
+             grupo_sap      = EXCLUDED.grupo_sap,
+             es_empaque     = EXCLUDED.es_empaque,
+             es_decoracion  = EXCLUDED.es_decoracion,
+             synced_at      = CURRENT_TIMESTAMP`,
+          [
+            articulo.itemCode,
+            line.ItemCode,
+            line.ItemName,
+            line.Quantity,
+            line.Warehouse,
+            line.IssueMethod,
+            line.VisualOrder || 0,
+            uomInfo.uom,
+            uomInfo.grupoSap,
+            esEmpaque,
+            uomInfo.esDecoracion,
+          ]
+        );
+      }
+      bomSincronizados++;
+
+    } catch (err) {
+      logger.error(`Error procesando BOM de ${articulo.itemCode}:`, err.message);
+      errores.push({ itemCode: articulo.itemCode, error: err.message });
+    }
+  }
+
+  // 4a. Espejo — BOM de padres que SAP ya no devuelve (se congelaron/desactivaron o dejaron
+  //     de tener tipo de masa). Solo llega aquí si SAP respondió bien con un universo no vacío.
+  //     Sync completo: todos los padres fuera del universo (con freno por tope).
+  //     Sync puntual: solo los del filtro (sin tope).
+  let frenoHuerfanas = null;
+  try {
+    if (esSyncPuntual) {
+      for (const c of itemCodesNoEncontrados) await eliminarBOMDePadre(c, 'ítem fuera del universo de SAP (inactivo/sin tipo de masa)');
+    } else {
+      const codigosUniverso = articulos.map(a => a.itemCode);
+      const candidatas = await db.query(
+        `SELECT DISTINCT item_code_padre FROM sap_bom_componentes
+         WHERE item_code_padre != ALL($1::varchar[])
+         ORDER BY item_code_padre`,
+        [codigosUniverso]
+      );
+      const padres = candidatas.rows.map(r => r.item_code_padre);
+      if (padres.length > MAX_PADRES_HUERFANOS_POR_SYNC) {
+        // Freno de seguridad: borrar tantos padres de una vez parece un universo de SAP
+        // truncado o un filtro mal aplicado, no un cambio real. No se borra NADA; se deja
+        // registro y se reporta en la respuesta para que el administrador lo revise.
+        frenoHuerfanas = { total: padres.length, tope: MAX_PADRES_HUERFANOS_POR_SYNC, padres };
+        logger.error(`BOM sync: borrado de BOM huérfanas FRENADO — ${padres.length} padres fuera del universo de SAP superan el tope de ${MAX_PADRES_HUERFANOS_POR_SYNC}. No se borró nada. Padres: ${padres.join(', ')}`);
+        await db.query(
+          `INSERT INTO sap_sync_log (tipo_operacion, estado, error_message, response_payload)
+           VALUES ('BOM', 'ERROR', $1, $2)`,
+          [
+            `Borrado de BOM huérfanas frenado: ${padres.length} padres superan el tope de ${MAX_PADRES_HUERFANOS_POR_SYNC}`,
+            JSON.stringify(frenoHuerfanas),
+          ]
+        );
+      } else if (padres.length > 0) {
+        await db.query(
+          `DELETE FROM sap_bom_componentes WHERE item_code_padre = ANY($1::varchar[])`,
+          [padres]
+        );
+        for (const p of padres) logger.info(`BOM sync: BOM de ${p} eliminada de Orbit — el artículo ya no está en el universo de SAP`);
+        bomEliminadas += padres.length;
+      }
+    }
+  } catch (espejoErr) {
+    logger.error(`BOM sync: fallo eliminando BOM huérfanas: ${espejoErr.message}`);
+    errores.push({ itemCode: '(huérfanas)', error: espejoErr.message });
+  }
+
+  // 4b. Propagar es_decoracion recién sincronizado a masas en PESAJE activo.
+  //     Solo masas que aún no confirmaron ese ingrediente (pesado != true) — nunca
+  //     se toca histórico ya pesado/confirmado. Aplica también hacia futuro porque
+  //     cada sync de BOM vuelve a correr esta cascada.
+  let ingredientesActualizados = 0;
+  try {
+    const cascadaResult = await db.query(
+      `UPDATE ingredientes_masa im
+       SET es_decoracion = sub.es_decoracion,
+           updated_at = NOW()
+       FROM (
+         SELECT item_code_comp, bool_or(es_decoracion) AS es_decoracion
+         FROM sap_bom_componentes
+         GROUP BY item_code_comp
+       ) sub, masas_produccion mp
+       WHERE im.masa_id = mp.id
+         AND im.ingrediente_sap_code = sub.item_code_comp
+         AND mp.fase_actual = 'PESAJE'
+         AND mp.estado NOT IN ('CANCELADA')
+         AND im.pesado IS DISTINCT FROM true
+         AND im.es_decoracion IS DISTINCT FROM sub.es_decoracion`
+    );
+    ingredientesActualizados = cascadaResult.rowCount;
+    if (ingredientesActualizados > 0) {
+      logger.info(`BOM sync: es_decoracion actualizado en ${ingredientesActualizados} ingrediente(s) de masas activas en PESAJE`);
+    }
+  } catch (cascadaErr) {
+    // No crítico: si falla, el catálogo (sap_bom_componentes) igual quedó correcto
+    // y aplicará a las próximas masas que se consoliden.
+    logger.warn(`BOM sync: cascada a ingredientes_masa falló (no crítico): ${cascadaErr.message}`);
+  }
+
+  // 5. Registrar en log de sincronización
+  await db.query(
+    `INSERT INTO sap_sync_log (tipo_operacion, estado, request_payload, response_payload)
+     VALUES ('BOM', 'SUCCESS', $1, $2)`,
+    [
+      JSON.stringify({}),
+      JSON.stringify({
+        articulos_procesados: articulosUpserted,
+        bom_sincronizados:    bomSincronizados,
+        sin_bom:              sinBOM,
+        bom_eliminadas:       bomEliminadas,
+        borrado_huerfanas_frenado: frenoHuerfanas,
+        componentes_consolidados: componentesConsolidados,
+        errores:              errores.length,
+        ingredientes_actualizados: ingredientesActualizados,
+        sync_puntual:         esSyncPuntual,
+      }),
+    ]
+  );
+
+  logger.info(`Sync BOM completada${esSyncPuntual ? ' (puntual)' : ''}: ${articulosUpserted} artículos, ${bomSincronizados} con BOM, ${sinBOM} sin BOM, ${bomEliminadas} BOM eliminadas, ${componentesConsolidados} componentes consolidados, ${ingredientesActualizados} ingredientes actualizados en masas activas`);
+
+  return {
+    vacio: false,
+    message: (esSyncPuntual
+      ? `Sincronización puntual completada: ${bomSincronizados} de ${itemCodesFiltro.length} código(s)`
+      : `BOM sincronizado: ${bomSincronizados} artículos con lista de materiales`)
+      + (frenoHuerfanas
+        ? `. ATENCIÓN: no se borró ninguna BOM de artículos ausentes en SAP porque son ${frenoHuerfanas.total} (tope ${frenoHuerfanas.tope}); revise el registro de sincronización.`
+        : ''),
+    data: {
+      articulos_procesados: articulosUpserted,
+      bom_sincronizados:    bomSincronizados,
+      sin_bom:              sinBOM,
+      bom_eliminadas:       bomEliminadas,
+      borrado_huerfanas_frenado: frenoHuerfanas,
+      componentes_consolidados: componentesConsolidados,
+      ingredientes_actualizados: ingredientesActualizados,
+      item_codes_no_encontrados: itemCodesNoEncontrados,
+      errores:              errores.length > 0 ? errores : undefined,
+    },
+  };
+};
+
+const normalizarItemsFiltro = (itemsParam) => (
+  itemsParam
+    ? (Array.isArray(itemsParam) ? itemsParam : String(itemsParam).split(','))
+        .map(c => String(c).trim().toUpperCase())
+        .filter(c => c.length > 0)
+    : null
+);
+
+/**
  * @desc    Sincronizar Listas de Materiales (BOM) desde SAP
  *          Trae artículos con U_JZ_Tipos_Masa + sus ProductTrees y guarda
  *          ÚNICAMENTE la lista de materiales en sap_bom_componentes — el dato
  *          maestro del artículo (sap_articulos) es responsabilidad exclusiva de
  *          sincronizarInventarioMP (sesión 2026-08-20, sección 3.8).
- *          v2: guarda uom, grupo_sap y es_empaque en sap_bom_componentes.
+ *          Espejo de SAP: elimina BOM que SAP ya no tiene y suma componentes repetidos.
  * @route   POST /api/sap/sincronizar-bom
  * @access  Private (Admin/Supervisor)
  */
 const sincronizarBOM = async (req, res, next) => {
   try {
     // Filtro puntual opcional: { "items": "MP0029,MP0080" } sincroniza solo esos
-    // artículos, pero desde 3f4796d (sección 3.9) esta función ya NO escribe
-    // sap_articulos (dato maestro: tamaño/forma/tipo de masa) — sincronizarBOM,
-    // puntual o completo, solo trae la lista de materiales (sap_bom_componentes,
-    // incluye uom/grupo_sap/es_decoracion de los componentes). Si se necesita
-    // forzar el dato maestro de un ítem puntual, hoy no hay forma — habría que
-    // agregar el mismo filtro a sincronizarInventarioMP (pendiente de decidir,
-    // no se asume aquí).
-    const itemsParam = req?.body?.items;
-    const itemCodesFiltro = itemsParam
-      ? (Array.isArray(itemsParam) ? itemsParam : itemsParam.split(','))
-          .map(c => String(c).trim().toUpperCase())
-          .filter(c => c.length > 0)
-      : null;
-    const esSyncPuntual = !!(itemCodesFiltro && itemCodesFiltro.length > 0);
-
-    logger.info(
-      esSyncPuntual
-        ? `Iniciando sincronización puntual de BOM para: ${itemCodesFiltro.join(', ')}`
-        : 'Iniciando sincronización de BOM desde SAP...'
-    );
-
-    // 0. Sincronizar tipos de masa primero (peso_maximo_division) — no crítico,
-    //    si falla no debe tumbar el resto de la sincronización de BOM.
-    //    Se omite en sync puntual: no aplica a un ítem específico.
-    if (!esSyncPuntual) {
-      try {
-        const tiposMasaResult = await syncTiposMasaCore();
-        logger.info(`Tipos de masa (dentro de BOM sync): ${tiposMasaResult.insertados} nuevos, ${tiposMasaResult.yaExistian} actualizados/ya existían`);
-      } catch (tiposMasaErr) {
-        logger.warn(`Sincronización de tipos de masa falló dentro de BOM sync (no crítico): ${tiposMasaErr.message}`);
-      }
-    }
-
-    // 1. Traer artículos con tipo de masa desde SAP (todos, o solo el filtro puntual)
-    const usarHana = process.env.SAP_READ_MODE === 'hana';
-    let articulos = usarHana
-      ? await sapService.getArticulosConTipoMasaConBOMHANA(itemCodesFiltro)
-      : await sapService.getArticulosConTipoMasa();
-
-    if (!usarHana && esSyncPuntual) {
-      // Service Layer no soporta filtro nativo aquí: se filtra en memoria tras traer todo.
-      articulos = articulos.filter(a => itemCodesFiltro.includes(String(a.itemCode).toUpperCase()));
-    }
-
-    const itemCodesNoEncontrados = esSyncPuntual
-      ? itemCodesFiltro.filter(c => !articulos.some(a => String(a.itemCode).toUpperCase() === c))
-      : [];
-
-    if (articulos.length === 0) {
-      return res.json({
-        success: true,
-        message: esSyncPuntual
-          ? 'Ninguno de los códigos indicados tiene tipo de masa configurado en SAP'
-          : 'SAP no retornó artículos con tipo de masa configurado',
-        data: { articulos_procesados: 0, bom_sincronizados: 0, sin_bom: 0, item_codes_no_encontrados: itemCodesNoEncontrados },
-      });
-    }
-
-    let articulosUpserted = 0;
-    let bomSincronizados  = 0;
-    let sinBOM            = 0;
-    const errores         = [];
-
-    for (const articulo of articulos) {
-      try {
-        // Dato maestro del artículo (sales_qty_per_pack, gramaje, multiplo_divisor,
-        // tamanio, forma, peso_masa_dividida, dias_vencimiento, tipo_masa) YA NO se
-        // escribe aquí — sincronizarBOM solo escribe listas de materiales
-        // (sap_bom_componentes). El único dueño de sap_articulos es
-        // sincronizarInventarioMP (ver sesión 2026-08-20, sección 3.8: eliminaba la
-        // race condition de dos fetches independientes de SAP escribiendo la misma
-        // fila en el mismo ciclo de cron).
-        articulosUpserted++;
-
-        // 2. Obtener BOM del artículo — ya viene incluido si usamos HANA
-        const bomLines = usarHana
-          ? (articulo.bom || []).map(c => ({
-              ItemCode: c.itemCode, ItemName: c.itemName, Quantity: c.quantity,
-              Warehouse: c.warehouse, IssueMethod: c.issueMethod, VisualOrder: c.visualOrder,
-            }))
-          : await sapService.getBOM(articulo.itemCode);
-
-        if (!bomLines || bomLines.length === 0) {
-          sinBOM++;
-          continue;
-        }
-
-        // 3. Obtener UoM e ItemsGroupCode de todos los componentes — ya viene incluido si usamos HANA
-        const itemCodeComp = bomLines.map(l => l.ItemCode);
-        const uomMap       = usarHana
-          ? Object.fromEntries((articulo.bom || []).map(c => [
-              c.itemCode, { uom: c.uom, grupoSap: c.grupoSap, esDecoracion: c.esDecoracion },
-            ]))
-          : await sapService.getItemsUoM(itemCodeComp);
-
-        // 3b. Eliminar componentes que ya no existen en el BOM de SAP
-        //     Esto garantiza que la DB quede idéntica a lo que dice SAP.
-        if (itemCodeComp.length > 0) {
-          const deleted = await db.query(
-            `DELETE FROM sap_bom_componentes
-             WHERE item_code_padre = $1
-               AND item_code_comp != ALL($2::varchar[])`,
-            [articulo.itemCode, itemCodeComp]
-          );
-          if (deleted.rowCount > 0) {
-            logger.info(`BOM sync: eliminados ${deleted.rowCount} componentes obsoletos de ${articulo.itemCode}`);
-          }
-        }
-
-        // 4. Upsert de cada componente con uom y grupo_sap
-        for (const line of bomLines) {
-          const uomInfo  = uomMap[line.ItemCode] || { uom: null, grupoSap: null, esDecoracion: false };
-          const esEmpaque = uomInfo.grupoSap === 182;
-
-          await db.query(
-            `INSERT INTO sap_bom_componentes
-               (item_code_padre, item_code_comp, item_name_comp,
-                cantidad, warehouse, issue_method, visual_order,
-                uom, grupo_sap, es_empaque, es_decoracion,
-                synced_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,CURRENT_TIMESTAMP)
-             ON CONFLICT (item_code_padre, item_code_comp) DO UPDATE SET
-               item_name_comp = EXCLUDED.item_name_comp,
-               cantidad       = EXCLUDED.cantidad,
-               warehouse      = EXCLUDED.warehouse,
-               issue_method   = EXCLUDED.issue_method,
-               visual_order   = EXCLUDED.visual_order,
-               uom            = EXCLUDED.uom,
-               grupo_sap      = EXCLUDED.grupo_sap,
-               es_empaque     = EXCLUDED.es_empaque,
-               es_decoracion  = EXCLUDED.es_decoracion,
-               synced_at      = CURRENT_TIMESTAMP`,
-            [
-              articulo.itemCode,
-              line.ItemCode,
-              line.ItemName,
-              line.Quantity,
-              line.Warehouse,
-              line.IssueMethod,
-              line.VisualOrder || 0,
-              uomInfo.uom,
-              uomInfo.grupoSap,
-              esEmpaque,
-              uomInfo.esDecoracion,
-            ]
-          );
-        }
-        bomSincronizados++;
-
-      } catch (err) {
-        logger.error(`Error procesando BOM de ${articulo.itemCode}:`, err.message);
-        errores.push({ itemCode: articulo.itemCode, error: err.message });
-      }
-    }
-
-    // Marcar como inactivos ya NO es responsabilidad de sincronizarBOM —
-    // sap_articulos.activo es dato maestro, se movió a sincronizarInventarioMP
-    // (única dueña de sap_articulos, ver sesión 2026-08-20 sección 3.8).
-
-    // 4b. Propagar es_decoracion recién sincronizado a masas en PESAJE activo.
-    //     Solo masas que aún no confirmaron ese ingrediente (pesado != true) — nunca
-    //     se toca histórico ya pesado/confirmado. Aplica también hacia futuro porque
-    //     cada sync de BOM vuelve a correr esta cascada.
-    let ingredientesActualizados = 0;
-    try {
-      const cascadaResult = await db.query(
-        `UPDATE ingredientes_masa im
-         SET es_decoracion = sub.es_decoracion,
-             updated_at = NOW()
-         FROM (
-           SELECT item_code_comp, bool_or(es_decoracion) AS es_decoracion
-           FROM sap_bom_componentes
-           GROUP BY item_code_comp
-         ) sub, masas_produccion mp
-         WHERE im.masa_id = mp.id
-           AND im.ingrediente_sap_code = sub.item_code_comp
-           AND mp.fase_actual = 'PESAJE'
-           AND mp.estado NOT IN ('CANCELADA')
-           AND im.pesado IS DISTINCT FROM true
-           AND im.es_decoracion IS DISTINCT FROM sub.es_decoracion`
-      );
-      ingredientesActualizados = cascadaResult.rowCount;
-      if (ingredientesActualizados > 0) {
-        logger.info(`BOM sync: es_decoracion actualizado en ${ingredientesActualizados} ingrediente(s) de masas activas en PESAJE`);
-      }
-    } catch (cascadaErr) {
-      // No crítico: si falla, el catálogo (sap_bom_componentes) igual quedó correcto
-      // y aplicará a las próximas masas que se consoliden.
-      logger.warn(`BOM sync: cascada a ingredientes_masa falló (no crítico): ${cascadaErr.message}`);
-    }
-
-    // 5. Registrar en log de sincronización
-    await db.query(
-      `INSERT INTO sap_sync_log (tipo_operacion, estado, request_payload, response_payload)
-       VALUES ('BOM', 'SUCCESS', $1, $2)`,
-      [
-        JSON.stringify({}),
-        JSON.stringify({
-          articulos_procesados: articulosUpserted,
-          bom_sincronizados:    bomSincronizados,
-          sin_bom:              sinBOM,
-          errores:              errores.length,
-          ingredientes_actualizados: ingredientesActualizados,
-          sync_puntual:         esSyncPuntual,
-        }),
-      ]
-    );
-
-    logger.info(`Sync BOM completada${esSyncPuntual ? ' (puntual)' : ''}: ${articulosUpserted} artículos, ${bomSincronizados} con BOM, ${sinBOM} sin BOM, ${ingredientesActualizados} ingredientes actualizados en masas activas`);
-
-    return res.json({
-      success: true,
-      message: esSyncPuntual
-        ? `Sincronización puntual completada: ${bomSincronizados} de ${itemCodesFiltro.length} código(s)`
-        : `BOM sincronizado: ${bomSincronizados} artículos con lista de materiales`,
-      data: {
-        articulos_procesados: articulosUpserted,
-        bom_sincronizados:    bomSincronizados,
-        sin_bom:              sinBOM,
-        ingredientes_actualizados: ingredientesActualizados,
-        item_codes_no_encontrados: itemCodesNoEncontrados,
-        errores:              errores.length > 0 ? errores : undefined,
-      },
-    });
+    // artículos. sincronizarBOM solo trae la lista de materiales (sap_bom_componentes);
+    // el dato maestro (sap_articulos) lo escribe sincronizarInventarioMP.
+    const resultado = await sincronizarBOMCore(normalizarItemsFiltro(req?.body?.items));
+    return res.json({ success: true, message: resultado.message, data: resultado.data });
 
   } catch (error) {
     logger.error('Error en sincronización BOM:', sanitizeForLog(error));
@@ -1966,6 +2070,99 @@ const sincronizarBOM = async (req, res, next) => {
 };
 
 const LOCK_KEY_INVENTARIO_LOTES = 990001;
+
+/**
+ * Dato maestro de artículos PT (sap_articulos) desde SAP. Con filtro puntual solo
+ * toca esos ítems; sin filtro es el universo completo y además inactiva los que SAP
+ * ya no devuelve. Reutilizada por sincronizarInventarioMP (paso 3) y por
+ * resincronizarMasa. `client` ya debe estar dentro de una transacción.
+ * Devuelve la cantidad de artículos actualizados; lanza ante error de SAP.
+ */
+const actualizarArticulosPT = async (client, itemCodesFiltroPT) => {
+  const esSyncPuntualPT = !!(itemCodesFiltroPT && itemCodesFiltroPT.length > 0);
+  let articulosActualizados = 0;
+  const articulosPT = await sapService.getArticulosConTipoMasa(itemCodesFiltroPT);
+  for (const articulo of articulosPT) {
+    await client.query(
+      `INSERT INTO sap_articulos
+         (item_code, item_name, tipo_masa, sales_qty_per_pack, gramaje, multiplo_divisor, tamanio, forma, peso_masa_dividida, dias_vencimiento, requiere_formado, campos_incompletos, activo, synced_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, true, NOW(), NOW())
+       ON CONFLICT (item_code) DO UPDATE SET
+         item_name          = EXCLUDED.item_name,
+         tipo_masa          = EXCLUDED.tipo_masa,
+         sales_qty_per_pack = EXCLUDED.sales_qty_per_pack,
+         gramaje            = EXCLUDED.gramaje,
+         multiplo_divisor   = EXCLUDED.multiplo_divisor,
+         tamanio            = EXCLUDED.tamanio,
+         forma              = EXCLUDED.forma,
+         peso_masa_dividida = COALESCE(EXCLUDED.peso_masa_dividida, sap_articulos.peso_masa_dividida),
+         dias_vencimiento   = COALESCE(EXCLUDED.dias_vencimiento, sap_articulos.dias_vencimiento),
+         requiere_formado   = EXCLUDED.requiere_formado,
+         campos_incompletos = EXCLUDED.campos_incompletos,
+         activo             = true,
+         synced_at          = NOW(),
+         updated_at         = NOW()`,
+      [
+        articulo.itemCode,
+        articulo.itemName,
+        articulo.tipoMasa,
+        articulo.salesQtyPerPack,
+        articulo.gramaje,
+        articulo.multiploDivisor || 0,
+        articulo.tamanio,
+        articulo.forma,
+        articulo.pesoMasaDividida,
+        articulo.diasVencimiento,
+        // requiere_formado (migración 060): articulo.esFormado ya viene resuelto
+        // de getArticulosConTipoMasa() (sap.service.js:736, misma fórmula que
+        // sap.service.js:559 del flujo de OV) — no se reimplementa el parseo aquí.
+        articulo.esFormado || false,
+        // campos_incompletos (migración 061): detectado sobre el UDF crudo de
+        // SAP (sap.service.js: detectarCamposIncompletos), no sobre el valor
+        // ya resuelto con fallback — insumo para el bloqueo de aprobación por
+        // dato maestro incompleto (masas.controller.js: aprobarMasaCore).
+        articulo.camposIncompletos || [],
+      ]
+    );
+    articulosActualizados++;
+  }
+  logger.info(`Inventario MP: ${articulosActualizados} artículos PT actualizados en sap_articulos`);
+
+  // Marcar como inactivos los artículos que ya no vienen de SAP (antes vivía
+  // en sincronizarBOM). Solo es seguro cuando articulosPT representa el
+  // universo COMPLETO — con filtro puntual (itemCodesFiltroPT), articulosPT
+  // trae 1-2 ítems nada más, y este UPDATE desactivaría por error todo el
+  // resto de sap_articulos. Se salta explícitamente en sync puntual.
+  if (!esSyncPuntualPT) {
+    const itemCodesActivos = articulosPT.map(a => a.itemCode);
+    if (itemCodesActivos.length > 0) {
+      const inactivadosResult = await client.query(
+        `UPDATE sap_articulos SET activo = false, updated_at = NOW()
+         WHERE item_code != ALL($1::varchar[]) AND activo = true`,
+        [itemCodesActivos]
+      );
+      if (inactivadosResult.rowCount > 0)
+        logger.info(`Inventario MP: ${inactivadosResult.rowCount} artículos marcados inactivos (ya no están en SAP)`);
+    }
+  }
+
+  // Sync puntual: un ítem pedido que SAP NO devolvió (inactivo/congelado/sin tipo de masa)
+  // ya no es producible — se marca inactivo para que la regla R1 lo refleje de inmediato.
+  if (esSyncPuntualPT) {
+    const devueltos = new Set(articulosPT.map(a => String(a.itemCode).toUpperCase()));
+    const ausentes = itemCodesFiltroPT.filter(c => !devueltos.has(c));
+    if (ausentes.length > 0) {
+      await client.query(
+        `UPDATE sap_articulos SET activo = false, updated_at = NOW()
+         WHERE item_code = ANY($1::varchar[]) AND activo = true`,
+        [ausentes]
+      );
+      logger.info(`Dato maestro puntual: ${ausentes.join(', ')} no vienen de SAP — marcados inactivos`);
+    }
+  }
+
+  return articulosActualizados;
+};
 
 const sincronizarInventarioMP = async (req, res, next) => {
   const client = await db.getClient();
@@ -2133,70 +2330,7 @@ const sincronizarInventarioMP = async (req, res, next) => {
     // SAP (que también vivía en BOM).
     let articulosActualizados = 0;
     try {
-      const articulosPT = await sapService.getArticulosConTipoMasa(itemCodesFiltroPT);
-      for (const articulo of articulosPT) {
-        await client.query(
-          `INSERT INTO sap_articulos
-             (item_code, item_name, tipo_masa, sales_qty_per_pack, gramaje, multiplo_divisor, tamanio, forma, peso_masa_dividida, dias_vencimiento, requiere_formado, campos_incompletos, activo, synced_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, true, NOW(), NOW())
-           ON CONFLICT (item_code) DO UPDATE SET
-             item_name          = EXCLUDED.item_name,
-             tipo_masa          = EXCLUDED.tipo_masa,
-             sales_qty_per_pack = EXCLUDED.sales_qty_per_pack,
-             gramaje            = EXCLUDED.gramaje,
-             multiplo_divisor   = EXCLUDED.multiplo_divisor,
-             tamanio            = EXCLUDED.tamanio,
-             forma              = EXCLUDED.forma,
-             peso_masa_dividida = COALESCE(EXCLUDED.peso_masa_dividida, sap_articulos.peso_masa_dividida),
-             dias_vencimiento   = COALESCE(EXCLUDED.dias_vencimiento, sap_articulos.dias_vencimiento),
-             requiere_formado   = EXCLUDED.requiere_formado,
-             campos_incompletos = EXCLUDED.campos_incompletos,
-             activo             = true,
-             synced_at          = NOW(),
-             updated_at         = NOW()`,
-          [
-            articulo.itemCode,
-            articulo.itemName,
-            articulo.tipoMasa,
-            articulo.salesQtyPerPack,
-            articulo.gramaje,
-            articulo.multiploDivisor || 0,
-            articulo.tamanio,
-            articulo.forma,
-            articulo.pesoMasaDividida,
-            articulo.diasVencimiento,
-            // requiere_formado (migración 060): articulo.esFormado ya viene resuelto
-            // de getArticulosConTipoMasa() (sap.service.js:736, misma fórmula que
-            // sap.service.js:559 del flujo de OV) — no se reimplementa el parseo aquí.
-            articulo.esFormado || false,
-            // campos_incompletos (migración 061): detectado sobre el UDF crudo de
-            // SAP (sap.service.js: detectarCamposIncompletos), no sobre el valor
-            // ya resuelto con fallback — insumo para el bloqueo de aprobación por
-            // dato maestro incompleto (masas.controller.js: aprobarMasaCore).
-            articulo.camposIncompletos || [],
-          ]
-        );
-        articulosActualizados++;
-      }
-      logger.info(`Inventario MP: ${articulosActualizados} artículos PT actualizados en sap_articulos`);
-
-      // Marcar como inactivos los artículos que ya no vienen de SAP (antes vivía
-      // en sincronizarBOM). Solo es seguro cuando articulosPT representa el
-      // universo COMPLETO — con filtro puntual (itemCodesFiltroPT), articulosPT
-      // trae 1-2 ítems nada más, y este UPDATE desactivaría por error todo el
-      // resto de sap_articulos. Se salta explícitamente en sync puntual.
-      if (!esSyncPuntualPT) {
-        const itemCodesActivos = articulosPT.map(a => a.itemCode);
-        if (itemCodesActivos.length > 0) {
-          const inactivadosResult = await client.query(
-            `UPDATE sap_articulos SET activo = false, updated_at = NOW()
-             WHERE item_code != ALL($1::varchar[]) AND activo = true`,
-            [itemCodesActivos]
-          );
-          if (inactivadosResult.rowCount > 0)
-            logger.info(`Inventario MP: ${inactivadosResult.rowCount} artículos marcados inactivos (ya no están en SAP)`);
-        }
-      }
+      articulosActualizados = await actualizarArticulosPT(client, itemCodesFiltroPT);
     } catch (ptErr) {
       // No crítico — el inventario MP ya sincronizó correctamente
       logger.warn(`Inventario MP: fallo al actualizar sap_articulos (no crítico): ${ptErr.message}`);
@@ -2424,12 +2558,85 @@ const getInventarioMP = async (req, res, next) => {
   }
 };
 
+/**
+ * @desc    Re-sincronización puntual desde una masa bloqueada: trae de SAP el dato
+ *          maestro (sap_articulos) y la BOM (sap_bom_componentes) SOLO de los ítems
+ *          de esa masa y devuelve el resultado de validarAptitudMasa.
+ *          Respeta el lock de inventario/lotes (LOCK_KEY_INVENTARIO_LOTES): si hay
+ *          una sincronización en curso responde 409.
+ * @route   POST /api/sap/resincronizar-masa/:masaId
+ * @access  Private (Admin/Supervisor)
+ */
+const resincronizarMasa = async (req, res, next) => {
+  const { masaId } = req.params;
+  try {
+    const masa = await db.query(`SELECT id FROM masas_produccion WHERE id = $1`, [masaId]);
+    if (masa.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Masa no encontrada' });
+    }
+    const itemsR = await db.query(
+      `SELECT DISTINCT UPPER(sap_item_code) AS sap_item_code
+       FROM productos_por_masa
+       WHERE masa_id = $1 AND sap_item_code IS NOT NULL AND sap_item_code <> ''`,
+      [masaId]
+    );
+    const items = itemsR.rows.map(r => r.sap_item_code);
+    if (items.length === 0) {
+      return res.status(400).json({ success: false, message: 'La masa no tiene productos con código SAP para sincronizar.' });
+    }
+
+    // 1. Dato maestro puntual, bajo el mismo advisory lock que sincronizarInventarioMP
+    const client = await db.getClient();
+    try {
+      await client.query('BEGIN');
+      const lockResult = await client.query(`SELECT pg_try_advisory_xact_lock($1) AS adquirido`, [LOCK_KEY_INVENTARIO_LOTES]);
+      if (!lockResult.rows[0].adquirido) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          message: 'Ya hay una sincronización de inventario/lotes en curso. Intente nuevamente en unos minutos.',
+        });
+      }
+      await actualizarArticulosPT(client, items);
+      await client.query('COMMIT');
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* ya cerrada */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    // 2. BOM puntual (espejo: puede eliminar la BOM si SAP ya no la tiene)
+    const bom = await sincronizarBOMCore(items);
+
+    // 3. Resultado de las reglas R1-R4 con los datos recién sincronizados
+    const aptitud = await validarAptitudMasa(masaId, db);
+    logger.info(`Resincronización puntual masa ${masaId} (${items.join(', ')}): apta=${aptitud.apta}`);
+
+    return res.json({
+      success: true,
+      message: aptitud.apta
+        ? 'Sincronizado desde SAP: la masa ya cumple los requisitos para producir.'
+        : 'Sincronizado desde SAP: la masa sigue bloqueada, revise los productos señalados.',
+      data: { ...aptitud, items_sincronizados: items, bom: bom.data },
+    });
+  } catch (error) {
+    logger.error(`Error en resincronización puntual de la masa ${masaId}:`, sanitizeForLog(error));
+    return res.status(500).json({
+      success: false,
+      message: 'La sincronización desde SAP falló; revise el registro de sincronización.',
+      error: error.message,
+    });
+  }
+};
+
 module.exports = {
   sincronizarSAP,
   sincronizarDemo,
   sincronizarDesdeOV,
   sincronizarTiposMasa,
   sincronizarBOM,
+  resincronizarMasa,
   getOrdenes,
   getOrdenesVenta,
   verificarStock,

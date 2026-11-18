@@ -21,6 +21,7 @@
 const fasesModel = require('../models/fases.model');
 const logger     = require('../utils/logger');
 const db         = require('../database/connection');
+const { bloquearSiNoApta } = require('../services/aptitud.service');
 const { upqDesdeProducto } = require('../utils/unidadesPorPaquete');
 
 // ─────────────────────────────────────────────
@@ -1428,6 +1429,12 @@ const updateProgreso = async (req, res, next) => {
     if (!accionesValidas.includes(accion.toLowerCase()))
       return res.status(400).json({ success: false, message: 'Acción inválida' });
 
+    // Camino alterno de avance: completar/iniciar PLANIFICACION o PESAJE por este endpoint
+    // genérico debe pasar por la misma validación que completarFase/confirmarPesaje.
+    if (['PLANIFICACION', 'PESAJE'].includes(fase.toUpperCase()) && ['iniciar', 'completar'].includes(accion.toLowerCase())) {
+      if (await bloquearSiNoApta(masaId, res, db)) return;
+    }
+
     let estado, porcentaje;
     switch (accion.toLowerCase()) {
       case 'iniciar':    estado = 'EN_PROGRESO'; porcentaje = 0;   break;
@@ -1504,6 +1511,11 @@ const completarFase = async (req, res, next) => {
           codigo: 'MASA_YA_SUBDIVIDIDA',
         });
       }
+
+      // Bloqueo de la MASA COMPLETA antes de Pesaje: un solo producto sin BOM/peso, inactivo
+      // o con dato maestro incompleto impide completar Planificación (y, con ello, la
+      // subdivisión y el inicio de Pesaje). Va antes de cualquier escritura.
+      if (await bloquearSiNoApta(masaId, res, db)) return;
 
       // Guarda: sub-masas flujo directo (ya vienen con pesaje, van directo a completar planificación)
       if (masa.es_subdivision) {

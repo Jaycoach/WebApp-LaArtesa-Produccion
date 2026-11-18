@@ -11,6 +11,7 @@ import { formatBogotaTime } from '../../utils/timezone';
 import { ModalCancelarMasa } from '@/components/common/ModalCancelarMasa';
 import { BarraNavegacionFases } from '@/components/common/BarraNavegacionFases';
 import { displayLote } from '../../types/api';
+import { BloqueoMasaBanner } from '@/components/masas/BloqueoMasa';
 
 // ── Iconos SVG inline para cada fase ────────────────────────
 const FaseIcono: React.FC<{ fase: string; estado: string }> = ({ fase, estado }) => {
@@ -328,6 +329,8 @@ export const DetalleMasa: React.FC = () => {
             </div>
           </div>
         )}
+
+        <BloqueoMasaBanner masaId={Number(masaId)} aptitud={masa.aptitud} puedeSincronizar={esSupervisor} />
 
         {/* Información General */}
         <Card title="Información General">

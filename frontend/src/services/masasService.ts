@@ -158,6 +158,15 @@ export const masasService = {
   },
 
   /**
+   * Re-sincronizar desde SAP el dato maestro y la BOM de los productos de una masa
+   * y devolver el resultado de las reglas de aptitud (ADMIN/SUPERVISOR)
+   */
+  resincronizarMasa: async (masaId: number): Promise<{ apta: boolean; bloqueantes: any[] }> => {
+    const response = await apiService.post<any>(`/sap/resincronizar-masa/${masaId}`, {});
+    return response.data!;
+  },
+
+  /**
    * Marcar una masa como pendiente (ADMIN/SUPERVISOR)
    */
   marcarPendiente: async (masaId: number, motivo?: string): Promise<any> => {

@@ -36,7 +36,23 @@ export interface CorreosEmpaque {
 }
 
 // Masa de producción (resumen para lista)
+// Aptitud de producción (reglas R1-R4 del backend: services/aptitud.service.js)
+export type MotivoBloqueo = 'NO_EXISTE_O_INACTIVO' | 'DATO_MAESTRO_INCOMPLETO' | 'SIN_BOM' | 'BOM_SIN_PESO';
+export interface BloqueanteProducto {
+  producto_masa_id: number;
+  sap_item_code: string | null;
+  producto_nombre: string;
+  motivos: MotivoBloqueo[];
+  campos_incompletos: string[];
+  accion: string;
+}
+export interface AptitudMasa {
+  apta: boolean;
+  bloqueantes: BloqueanteProducto[];
+}
+
 export interface MasaProduccionResumen {
+  aptitud?: AptitudMasa | null;
   id: number;
   codigo_masa: string;
   tipo_masa: string;
