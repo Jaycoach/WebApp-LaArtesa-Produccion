@@ -253,7 +253,7 @@ const updateUnidadesProgramadas = async (productoId, unidades, userId, motivo = 
     UPDATE productos_por_masa
     SET
       unidades_programadas = $1::integer,
-      kilos_programados = gramaje_unitario * ($1::integer * unidades_por_paquete) / 1000.0,
+      kilos_programados = gramaje_unitario * $1::integer / 1000.0,
       cantidad_paquetes = $1::integer,
       delta_ajuste = $3::integer,
       unidades_ajustadas = CASE

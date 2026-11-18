@@ -23,7 +23,8 @@ const getCfg = async (clave) => {
 // ── helper: repartir MP/MO/indirecto por peso REALMENTE producido ───────────
 // Reemplaza el reparto anterior por kilos_programados (planificado) — ahora
 // MP, MO e indirecto se prorratean por el peso real de cada producto
-// (uds_empacadas × unidades_pan_por_paquete × gramaje_unitario), coherente
+// (uds_empacadas × gramaje_unitario — la BOM de SAP es POR PAQUETE, así que
+// gramaje_unitario ya son g por paquete y NO se multiplica por panes), coherente
 // con el costo de empaque que ya se calculaba por consumo real. Usada tanto
 // para persistir costo_unitario_final en productos_por_masa (paso 8) como
 // para el UnitPrice enviado a SAP en InventoryGenEntries (paso 10) — antes
@@ -32,9 +33,11 @@ const calcularCostosPorProducto = (prodsRows, costoMPTotal, costoMOTotal, costoI
   const pesos = prodsRows.map((p) => {
     const uds = parseInt(p.uds_empacadas || 0);
     if (uds <= 0) return 0;
-    const panesXpaq = parseFloat(p.unidades_pan_por_paquete || 1);
+    // gramaje_unitario = g por PAQUETE (SUM grupo 181 de la BOM × 1000), uds = paquetes:
+    // el peso es uds × gramaje_unitario. Los panes por paquete solo sirven para pasar
+    // de paquetes a panes (costo por pan, abajo), nunca para el peso.
     const gramaje = parseFloat(p.gramaje_unitario || 0);
-    return uds * panesXpaq * gramaje;
+    return uds * gramaje;
   });
   const pesoTotalProducido = pesos.reduce((s, w) => s + w, 0);
 
@@ -755,7 +758,7 @@ exports.completarEmpaque = async (req, res) => {
       ? costoTotalFinal / totalPanesProducidos : 0;
 
     // 8. Actualizar costos finales — MP/MO/indirecto prorrateados por peso REAL
-    // producido (uds_empacadas × unidades_pan_por_paquete × gramaje_unitario),
+    // producido (uds_empacadas × gramaje_unitario, g por paquete),
     // empaque REAL por producto (BOM). Mismo cálculo que alimenta el UnitPrice
     // de SAP en el paso 10 (ver calcularCostosPorProducto).
     const costosPorProducto = calcularCostosPorProducto(
