@@ -888,7 +888,7 @@ const PanelEmpaqueMasa: React.FC<{
       if (itemSinStock) {
         mostrar('err',
           `⚠ Sin stock de "${itemSinStock.nombre}" (${itemSinStock.codigo}) en SAP. ` +
-          `Informa a compras para verificar saldo en almacén ALMP antes de reintentar.`
+          `Informa a compras para verificar el saldo de materiales de empaque (almacén ALEMP) antes de reintentar.`
         );
       } else {
         mostrar('err', e?.data?.message || e.message);
