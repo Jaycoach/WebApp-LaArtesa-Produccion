@@ -1391,7 +1391,7 @@ const PanelEmpaqueMasa: React.FC<{
             )}
             {materialesConConsumo.some((m: any) => m.consumo_real > 0 && m.stock_disponible < m.consumo_real) && (
               <div className="mt-3 bg-red-50 border border-red-200 rounded px-3 py-2 text-xs text-red-700">
-                ⚠ Hay materiales con stock insuficiente. SAP rechazará el movimiento al completar. Informa a compras para verificar saldos en almacén ALEMP.
+                ⚠ Hay materiales con stock insuficiente. SAP rechazará el movimiento al completar. Informa a compras para verificar el saldo de materiales de empaque (almacén ALEMP).
               </div>
             )}
           </Card>
